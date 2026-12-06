@@ -1,7 +1,10 @@
 import hashlib
 import os
 import time
+from urllib.parse import urljoin
+
 import requests
+from bs4 import BeautifulSoup
 
 CACHE_DIR = "cache"
 HEADERS = {
@@ -45,6 +48,36 @@ def fetch_page(url: str, cache_name: str | None = None, delay: float = 0.6) -> t
         return None, False
 
 
+def discover_books(max_pages: int = 3) -> list[tuple[str, str]]:
+    """Follows pagination up to max_pages and returns unique (book_url, source_page) pairs."""
+    current_url: str | None = "https://books.toscrape.com/catalogue/page-1.html"
+    discovered: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+    pages_visited = 0
+
+    while current_url and pages_visited < max_pages:
+        pages_visited += 1
+        html, _ = fetch_page(current_url, cache_name=f"catalogue-page-{pages_visited}.html")
+        if not html:
+            break
+
+        soup = BeautifulSoup(html, "html.parser")
+
+        for article in soup.select("article.product_pod h3 a"):
+            href = article.get("href")
+            if isinstance(href, str):
+                abs_url = urljoin(current_url, href)
+                if abs_url not in seen_urls:
+                    seen_urls.add(abs_url)
+                    discovered.append((abs_url, current_url))
+
+        next_link = soup.select_one("li.next a")
+        next_href = next_link.get("href") if next_link else None
+        current_url = urljoin(current_url, next_href) if isinstance(next_href, str) else None
+
+    print(f"catalogue_pages={pages_visited}, discovered={len(discovered)}, unique_urls={len(seen_urls)}")
+    return discovered
+
+
 if __name__ == "__main__":
-    start_url = "https://books.toscrape.com/catalogue/page-1.html"
-    fetch_page(start_url, cache_name="catalogue-page-1.html")
+    discover_books(max_pages=3)
