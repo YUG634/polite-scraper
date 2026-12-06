@@ -13,7 +13,7 @@ from pydantic import BaseModel, HttpUrl, ValidationError, field_validator
 CACHE_DIR = "cache"
 OUTPUT_DIR = "output"
 HEADERS = {
-    "User-Agent": "FlyRankInternship-A9/1.0 (+https://github.com/yourusername/your-repo)"
+    "User-Agent": "FlyRankInternship-A9/1.0 (+https://github.com/YUG634/polite-scraper)"
 }
 TIMEOUT = 10  # seconds
 
@@ -124,6 +124,7 @@ def discover_books(stats: dict, max_pages: int = 3) -> list[tuple[str, str]]:
         next_href = next_link.get("href") if next_link else None
         current_url = urljoin(current_url, next_href) if isinstance(next_href, str) else None
 
+    stats["catalogue_pages"] = pages_visited
     return discovered
 
 
@@ -176,15 +177,26 @@ def run_pipeline(include_fake_test_url: bool = False) -> None:
         "duration_seconds": 0.0,
         "pages_fetched": 0,
         "cache_hits": 0,
+        "catalogue_pages": 0,
+        "discovered": 0,
+        "unique_urls": 0,
+        "detail_pages": 0,
         "valid_records": 0,
         "invalid_records": 0,
         "failed_pages": 0,
     }
 
     books = discover_books(stats, max_pages=3)
+    stats["discovered"] = len(books)
+    stats["unique_urls"] = len({book_url for book_url, _ in books})
+    print(
+        f"catalogue_pages={stats['catalogue_pages']} "
+        f"discovered={stats['discovered']} unique_urls={stats['unique_urls']}"
+    )
+
     if include_fake_test_url:
         books.append((
-            "https://books.toscrape.com/catalogue/this-book-does-not-exist_99999/index.html",
+            "localtest://this-book-does-not-exist_99999/index.html",
             "https://books.toscrape.com/catalogue/page-1.html",
         ))
 
@@ -196,6 +208,9 @@ def run_pipeline(include_fake_test_url: bool = False) -> None:
         if not raw:
             continue
 
+        if stats["detail_pages"] == 0:
+            print(f"sample_raw_record={json.dumps(raw, ensure_ascii=False)}")
+        stats["detail_pages"] += 1
         raw["price_gbp"] = parse_price_gbp(raw.get("price_text", ""))
         try:
             validated = BookRecord(**raw)
@@ -209,6 +224,8 @@ def run_pipeline(include_fake_test_url: bool = False) -> None:
     stats["invalid_records"] = len(errors)
     stats["duration_seconds"] = round(time.perf_counter() - start_perf, 2)
 
+    print(f"detail_pages={stats['detail_pages']}")
+
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     with open(os.path.join(OUTPUT_DIR, "books.json"), "w", encoding="utf-8") as f:
         json.dump(valid_records, f, indent=2, ensure_ascii=False)
@@ -216,6 +233,8 @@ def run_pipeline(include_fake_test_url: bool = False) -> None:
         json.dump(errors, f, indent=2, ensure_ascii=False)
     with open(os.path.join(OUTPUT_DIR, "run-report.json"), "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2)
+
+    print(f"valid_records={stats['valid_records']}, errors={stats['invalid_records']}")
 
 
 if __name__ == "__main__":
