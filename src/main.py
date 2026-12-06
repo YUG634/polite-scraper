@@ -1,6 +1,8 @@
 import hashlib
+import json
 import os
 import time
+from datetime import datetime, timezone
 from urllib.parse import urljoin
 
 import requests
@@ -79,5 +81,44 @@ def discover_books(max_pages: int = 3) -> list[tuple[str, str]]:
     return discovered
 
 
+def extract_book_detail(book_url: str, source_page: str) -> dict | None:
+    """Extracts raw book fields strictly from article.product_page."""
+    html, _ = fetch_page(book_url)
+    if not html:
+        return None
+
+    soup = BeautifulSoup(html, "html.parser")
+    product = soup.select_one("article.product_page")
+    if not product:
+        return None
+
+    title_el = product.select_one("div.product_main h1")
+    price_el = product.select_one("div.product_main p.price_color")
+    avail_el = product.select_one("div.product_main p.instock.availability")
+    rating_el = product.select_one("div.product_main p.star-rating")
+    desc_el = product.select_one("#product_description ~ p")
+
+    rating_classes = (
+        [c for c in (rating_el.get("class") or []) if c != "star-rating"]
+        if rating_el
+        else []
+    )
+
+    return {
+        "title": title_el.get_text(strip=True) if title_el else "",
+        "product_url": book_url,
+        "price_text": price_el.get_text(strip=True) if price_el else "",
+        "availability_text": " ".join(avail_el.get_text().split()) if avail_el else "",
+        "rating_text": rating_classes[0] if rating_classes else "",
+        "description": desc_el.get_text(strip=True) if desc_el else None,
+        "source_page": source_page,
+        "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
 if __name__ == "__main__":
-    discover_books(max_pages=3)
+    books = discover_books(max_pages=3)
+    raw_records = [r for url, src in books if (r := extract_book_detail(url, src))]
+    print("\n--- SAMPLE RAW RECORD ---")
+    print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
+    print(f"detail_pages={len(raw_records)}")
