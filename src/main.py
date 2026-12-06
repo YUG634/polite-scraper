@@ -1,18 +1,40 @@
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from pydantic import BaseModel, HttpUrl, ValidationError, field_validator
 
 CACHE_DIR = "cache"
+OUTPUT_DIR = "output"
 HEADERS = {
     "User-Agent": "FlyRankInternship-A9/1.0 (+https://github.com/yourusername/your-repo)"
 }
 TIMEOUT = 10  # seconds
+
+
+class BookRecord(BaseModel):
+    title: str
+    product_url: HttpUrl
+    price_text: str
+    price_gbp: float
+    availability_text: str
+    rating_text: str
+    description: str | None = None
+    source_page: HttpUrl
+    fetched_at: str
+
+    @field_validator("title", "price_text", "availability_text", "rating_text")
+    @classmethod
+    def must_not_be_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Field cannot be empty")
+        return v
 
 
 def get_cache_path(url: str, custom_name: str | None = None) -> str:
@@ -51,7 +73,6 @@ def fetch_page(url: str, cache_name: str | None = None, delay: float = 0.6) -> t
 
 
 def discover_books(max_pages: int = 3) -> list[tuple[str, str]]:
-    """Follows pagination up to max_pages and returns unique (book_url, source_page) pairs."""
     current_url: str | None = "https://books.toscrape.com/catalogue/page-1.html"
     discovered: list[tuple[str, str]] = []
     seen_urls: set[str] = set()
@@ -77,12 +98,10 @@ def discover_books(max_pages: int = 3) -> list[tuple[str, str]]:
         next_href = next_link.get("href") if next_link else None
         current_url = urljoin(current_url, next_href) if isinstance(next_href, str) else None
 
-    print(f"catalogue_pages={pages_visited}, discovered={len(discovered)}, unique_urls={len(seen_urls)}")
     return discovered
 
 
 def extract_book_detail(book_url: str, source_page: str) -> dict | None:
-    """Extracts raw book fields strictly from article.product_page."""
     html, _ = fetch_page(book_url)
     if not html:
         return None
@@ -116,9 +135,36 @@ def extract_book_detail(book_url: str, source_page: str) -> dict | None:
     }
 
 
+def parse_price_gbp(price_text: str) -> float | None:
+    match = re.search(r"(\d+\.\d+)", price_text)
+    return float(match.group(1)) if match else None
+
+
+def normalize_and_validate(raw_records: list[dict]) -> tuple[list[dict], list[dict]]:
+    valid_by_url: dict[str, dict] = {}
+    errors: list[dict] = []
+
+    for raw in raw_records:
+        raw["price_gbp"] = parse_price_gbp(raw.get("price_text", ""))
+        try:
+            validated = BookRecord(**raw)
+            rec = validated.model_dump(mode="json")
+            valid_by_url[rec["product_url"]] = rec
+        except ValidationError as exc:
+            errors.append({"raw": raw, "error": exc.errors()})
+
+    return list(valid_by_url.values()), errors
+
+
 if __name__ == "__main__":
     books = discover_books(max_pages=3)
     raw_records = [r for url, src in books if (r := extract_book_detail(url, src))]
-    print("\n--- SAMPLE RAW RECORD ---")
-    print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
-    print(f"detail_pages={len(raw_records)}")
+    valid_records, errors = normalize_and_validate(raw_records)
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    with open(os.path.join(OUTPUT_DIR, "books.json"), "w", encoding="utf-8") as f:
+        json.dump(valid_records, f, indent=2, ensure_ascii=False)
+    with open(os.path.join(OUTPUT_DIR, "errors.json"), "w", encoding="utf-8") as f:
+        json.dump(errors, f, indent=2, ensure_ascii=False)
+
+    print(f"valid_records={len(valid_records)}, errors={len(errors)}")
