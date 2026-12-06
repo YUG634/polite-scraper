@@ -45,34 +45,60 @@ def get_cache_path(url: str, custom_name: str | None = None) -> str:
     return os.path.join(CACHE_DIR, f"{url_hash}.html")
 
 
-def fetch_page(url: str, cache_name: str | None = None, delay: float = 0.6) -> tuple[str | None, bool]:
+def fetch_page(url: str, stats: dict, cache_name: str | None = None, delay: float = 0.6) -> str | None:
     cache_path = get_cache_path(url, cache_name)
 
     if os.path.exists(cache_path):
         with open(cache_path, "r", encoding="utf-8") as f:
             html = f.read()
+        stats["cache_hits"] += 1
         print(f"CACHE HIT | {len(html)} bytes | {url}")
-        return html, True
+        return html
 
-    time.sleep(delay)
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-        if resp.status_code != 200:
+    for attempt in range(2):  # Initial try + max 1 retry on timeout / 5xx
+        time.sleep(delay)
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            if resp.status_code == 200:
+                resp.encoding = "utf-8"
+                html = resp.text
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    f.write(html)
+                stats["pages_fetched"] += 1
+                print(f"FETCH     | {len(html)} bytes | {url}")
+                return html
+
+            # Never retry 403 or 404
+            if resp.status_code in (403, 404):
+                print(f"SKIP ({resp.status_code}) | {url}")
+                stats["failed_pages"] += 1
+                return None
+
+            # Retry once on 5xx server error
+            if 500 <= resp.status_code < 600 and attempt == 0:
+                print(f"RETRY ({resp.status_code}) | {url}")
+                continue
+
             print(f"FAILED ({resp.status_code}) | {url}")
-            return None, False
+            stats["failed_pages"] += 1
+            return None
 
-        resp.encoding = "utf-8"
-        html = resp.text
-        with open(cache_path, "w", encoding="utf-8") as f:
-            f.write(html)
-        print(f"FETCH     | {len(html)} bytes | {url}")
-        return html, False
-    except requests.RequestException as exc:
-        print(f"ERROR ({exc}) | {url}")
-        return None, False
+        except requests.Timeout:
+            if attempt == 0:
+                print(f"RETRY (Timeout) | {url}")
+                continue
+            print(f"FAILED (Timeout) | {url}")
+            stats["failed_pages"] += 1
+            return None
+        except requests.RequestException as exc:
+            print(f"ERROR ({exc}) | {url}")
+            stats["failed_pages"] += 1
+            return None
+
+    return None
 
 
-def discover_books(max_pages: int = 3) -> list[tuple[str, str]]:
+def discover_books(stats: dict, max_pages: int = 3) -> list[tuple[str, str]]:
     current_url: str | None = "https://books.toscrape.com/catalogue/page-1.html"
     discovered: list[tuple[str, str]] = []
     seen_urls: set[str] = set()
@@ -80,7 +106,7 @@ def discover_books(max_pages: int = 3) -> list[tuple[str, str]]:
 
     while current_url and pages_visited < max_pages:
         pages_visited += 1
-        html, _ = fetch_page(current_url, cache_name=f"catalogue-page-{pages_visited}.html")
+        html = fetch_page(current_url, stats, cache_name=f"catalogue-page-{pages_visited}.html")
         if not html:
             break
 
@@ -101,14 +127,15 @@ def discover_books(max_pages: int = 3) -> list[tuple[str, str]]:
     return discovered
 
 
-def extract_book_detail(book_url: str, source_page: str) -> dict | None:
-    html, _ = fetch_page(book_url)
+def extract_book_detail(book_url: str, source_page: str, stats: dict) -> dict | None:
+    html = fetch_page(book_url, stats)
     if not html:
         return None
 
     soup = BeautifulSoup(html, "html.parser")
     product = soup.select_one("article.product_page")
     if not product:
+        stats["failed_pages"] += 1
         return None
 
     title_el = product.select_one("div.product_main h1")
@@ -140,11 +167,35 @@ def parse_price_gbp(price_text: str) -> float | None:
     return float(match.group(1)) if match else None
 
 
-def normalize_and_validate(raw_records: list[dict]) -> tuple[list[dict], list[dict]]:
+def run_pipeline(include_fake_test_url: bool = False) -> None:
+    start_dt = datetime.now(timezone.utc)
+    start_perf = time.perf_counter()
+
+    stats = {
+        "start_time": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_seconds": 0.0,
+        "pages_fetched": 0,
+        "cache_hits": 0,
+        "valid_records": 0,
+        "invalid_records": 0,
+        "failed_pages": 0,
+    }
+
+    books = discover_books(stats, max_pages=3)
+    if include_fake_test_url:
+        books.append((
+            "https://books.toscrape.com/catalogue/this-book-does-not-exist_99999/index.html",
+            "https://books.toscrape.com/catalogue/page-1.html",
+        ))
+
     valid_by_url: dict[str, dict] = {}
     errors: list[dict] = []
 
-    for raw in raw_records:
+    for book_url, source_page in books:
+        raw = extract_book_detail(book_url, source_page, stats)
+        if not raw:
+            continue
+
         raw["price_gbp"] = parse_price_gbp(raw.get("price_text", ""))
         try:
             validated = BookRecord(**raw)
@@ -153,18 +204,19 @@ def normalize_and_validate(raw_records: list[dict]) -> tuple[list[dict], list[di
         except ValidationError as exc:
             errors.append({"raw": raw, "error": exc.errors()})
 
-    return list(valid_by_url.values()), errors
-
-
-if __name__ == "__main__":
-    books = discover_books(max_pages=3)
-    raw_records = [r for url, src in books if (r := extract_book_detail(url, src))]
-    valid_records, errors = normalize_and_validate(raw_records)
+    valid_records = list(valid_by_url.values())
+    stats["valid_records"] = len(valid_records)
+    stats["invalid_records"] = len(errors)
+    stats["duration_seconds"] = round(time.perf_counter() - start_perf, 2)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     with open(os.path.join(OUTPUT_DIR, "books.json"), "w", encoding="utf-8") as f:
         json.dump(valid_records, f, indent=2, ensure_ascii=False)
     with open(os.path.join(OUTPUT_DIR, "errors.json"), "w", encoding="utf-8") as f:
         json.dump(errors, f, indent=2, ensure_ascii=False)
+    with open(os.path.join(OUTPUT_DIR, "run-report.json"), "w", encoding="utf-8") as f:
+        json.dump(stats, f, indent=2)
 
-    print(f"valid_records={len(valid_records)}, errors={len(errors)}")
+
+if __name__ == "__main__":
+    run_pipeline()
